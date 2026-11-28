@@ -9,6 +9,7 @@ import string
 import binascii
 
 import hashlib
+import numpy as np
 from cachetools import cached, LRUCache
 
 from beartype.typing import Literal, Optional, Sequence, Tuple
@@ -153,17 +154,32 @@ class Msa:
     """Class representing a parsed MSA file."""
 
     sequences: Sequence[str]
-    deletion_matrix: DeletionMatrix
+    deletion_matrix: Optional[DeletionMatrix]
     descriptions: Sequence[str]
     msa_type: MSA_TYPE
+    _deletion_flat: Optional[Tuple[np.ndarray, np.ndarray]] = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
+
+    def __getattribute__(self, name: str):
+        if name == "deletion_matrix":
+            val = object.__getattribute__(self, "deletion_matrix")
+            if val is None:
+                flat, lens = object.__getattribute__(self, "_deletion_flat")
+                val = deletion_bytes_to_matrix(flat, lens)
+                object.__setattr__(self, "deletion_matrix", val)
+            return val
+        return object.__getattribute__(self, name)
 
     def __post_init__(self):
         """Checks that all fields have the same length."""
-        if not (len(self.sequences) == len(self.deletion_matrix) == len(self.descriptions)):
+        del_flat = object.__getattribute__(self, "_deletion_flat")
+        del_len = len(del_flat[1]) if del_flat is not None else len(self.deletion_matrix)
+        if not (len(self.sequences) == del_len == len(self.descriptions)):
             raise ValueError(
                 "All fields for an MSA must have the same length. "
                 f"Got {len(self.sequences)} sequences, "
-                f"{len(self.deletion_matrix)} rows in the deletion matrix, and "
+                f"{del_len} rows in the deletion matrix, and "
                 f"{len(self.descriptions)} descriptions."
             )
 
@@ -171,8 +187,31 @@ class Msa:
         """Returns the number of sequences in the MSA."""
         return len(self.sequences)
 
+    def _slice_deletion_flat(self, start: int, end: int) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        del_flat = object.__getattribute__(self, "_deletion_flat")
+        if del_flat is None:
+            return None
+        flat, lens = del_flat
+        sub_lens = np.ascontiguousarray(lens[start:end], dtype=np.int32)
+        off_start = int(lens[:start].sum()) if start > 0 else 0
+        off_end = off_start + int(sub_lens.sum())
+        return np.ascontiguousarray(flat[off_start:off_end], dtype=np.int32), sub_lens
+
     def __add__(self, other):
         """Concatenates two MSAs."""
+        a_flat = object.__getattribute__(self, "_deletion_flat")
+        b_flat = object.__getattribute__(other, "_deletion_flat")
+        if a_flat is not None and b_flat is not None:
+            return Msa(
+                sequences=self.sequences + other.sequences,
+                deletion_matrix=None,
+                descriptions=self.descriptions + other.descriptions,
+                msa_type=self.msa_type,
+                _deletion_flat=(
+                    np.concatenate((a_flat[0], b_flat[0])),
+                    np.concatenate((a_flat[1], b_flat[1])),
+                ),
+            )
         return Msa(
             sequences=self.sequences + other.sequences,
             deletion_matrix=self.deletion_matrix + other.deletion_matrix,
@@ -183,22 +222,27 @@ class Msa:
     def truncate(self, max_seqs: int):
         """Truncates the MSA to the first `max_seqs` sequences."""
         max_seqs = min(len(self.sequences), max_seqs)
+        sub_flat = self._slice_deletion_flat(0, max_seqs)
         return Msa(
             sequences=self.sequences[:max_seqs],
-            deletion_matrix=self.deletion_matrix[:max_seqs],
+            deletion_matrix=None if sub_flat is not None else self.deletion_matrix[:max_seqs],
             descriptions=self.descriptions[:max_seqs],
             msa_type=self.msa_type,
+            _deletion_flat=sub_flat,
         )
 
     def random_truncate(self, max_seqs: int):
         """Truncates the MSA to a random range of `max_seqs` sequences."""
         max_seqs = min(len(self.sequences), max_seqs)
         start = random.randint(0, len(self.sequences) - max_seqs)  # nosec
+        end = start + max_seqs
+        sub_flat = self._slice_deletion_flat(start, end)
         return Msa(
-            sequences=self.sequences[start : start + max_seqs],
-            deletion_matrix=self.deletion_matrix[start : start + max_seqs],
-            descriptions=self.descriptions[start : start + max_seqs],
+            sequences=self.sequences[start:end],
+            deletion_matrix=None if sub_flat is not None else self.deletion_matrix[start:end],
+            descriptions=self.descriptions[start:end],
             msa_type=self.msa_type,
+            _deletion_flat=sub_flat,
         )
 
 
@@ -259,11 +303,14 @@ def parse_a3m(a3m_string: str, msa_type: MSA_TYPE) -> Msa:
         nim_sequences, nim_deletion_bytes, nim_row_lengths, nim_descriptions = (
             nim_a3m_parse.parse_a3m(a3m_string)
         )
+        del_flat = np.frombuffer(nim_deletion_bytes, dtype=np.int32)
+        del_lens = np.frombuffer(nim_row_lengths, dtype=np.int32)
         return Msa(
             sequences=nim_sequences,
-            deletion_matrix=deletion_bytes_to_matrix(nim_deletion_bytes, nim_row_lengths),
+            deletion_matrix=None,
             descriptions=nim_descriptions,
             msa_type=msa_type,
+            _deletion_flat=(del_flat, del_lens),
         )
 
     sequences, descriptions = parse_fasta(a3m_string)

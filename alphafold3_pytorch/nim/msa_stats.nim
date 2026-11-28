@@ -1,82 +1,62 @@
-# Nim computation of the per-residue MSA profile and deletion means, mirroring
-# `make_one_hot_np(...).mean(0)` and `np.clip(deletion_matrix, 0.0, 1.0).mean(0)`
-# in `alphafold3_pytorch.data.data_pipeline.make_msa_features`.
+# Standalone zero-copy MSA profile and deletion mean computation mirroring
+# `make_one_hot_np(...).mean(0)` and `np.clip(deletion_matrix, 0.0, 1.0).mean(0)`.
 #
-# The int32 buffers produced zero-copy by `msa_chain_to_int_features` are
-# consumed directly, avoiding the Python-side `tolist()` and `np.array`
-# round-trips.
-#
-# Bit-for-bit parity notes:
-# * `profile_all_seq` is the mean over sequences of an *int64* one-hot array,
-#   so numpy computes an exact integer sum divided once in float64. The same
-#   single float64 division of the exact int64 count is used here.
-# * `deletion_mean_all_seq` is the mean of *float32* `clip(values, 0, 1)`
-#   values, i.e. exact 0.0/1.0 entries; any summation order is exact, and one
-#   float32 division matches numpy's mean.
+# Bit-for-bit parity with NumPy:
+# * `profile_all_seq`: exact integer counts divided once in float64.
+# * `deletion_mean_all_seq`: exact count of positive deletions divided once in float32.
 
 import nimpy
-import nimpy/py_lib as lib
 import nimpy/py_types
 import nimpy/raw_buffers
-
-proc newTypedByteArray[T](size: int): (PPyObject, ptr UncheckedArray[T]) =
-  ## Create a zero-copy typed buffer over a fresh `bytes` object.
-  let obj = lib.pyLib.PyBytes_FromStringAndSize(nil, Py_ssize_t(size))
-  if obj.isNil:
-    raise newException(ValueError, "nimpy: PyBytes_FromStringAndSize failed")
-  var s: ptr char
-  var ln: Py_ssize_t
-  if lib.pyLib.PyBytes_AsStringAndSize(obj, addr s, addr ln) != 0:
-    raise newException(ValueError, "nimpy: failed to obtain bytes buffer")
-  (obj, cast[ptr UncheckedArray[T]](s))
-
-proc bytesToInt32Ptr(o: PyObject): ptr UncheckedArray[int32] =
-  ## nimporter_plus passes `bytes` args as writable `bytearray`s, so the
-  ## buffer protocol is used rather than the bytes-specific C API.
-  var buf: RawPyBuffer
-  getBuffer(o, buf, PyBUF_SIMPLE)
-  result = cast[ptr UncheckedArray[int32]](buf.buf)
-  release(buf)
+import py_common
 
 proc msa_profile*(
-    int_msa_bytes: PyObject,  # row-major int32 (num_sequences, num_res)
-    deletion_bytes: PyObject, # row-major int32 (num_sequences, num_res)
-    num_sequences: int32,
-    num_res: int32,
-    num_msa_one_hot: int32,
+    int_msa_bytes: PyObject;  # row-major int32 (num_sequences, num_res)
+    deletion_bytes: PyObject; # row-major int32 (num_sequences, num_res)
+    num_sequences: int32;
+    num_res: int32;
+    num_msa_one_hot: int32;
 ): (PPyObject, PPyObject) {.exportpy.} =
-  ## Returns `(profile_bytes, deletion_mean_bytes)`.
-  ## * `profile_all_seq`: float64 (num_res, num_msa_one_hot)
-  ## * `deletion_mean_all_seq`: float32 (num_res)
-  let int_ptr = bytesToInt32Ptr(int_msa_bytes)
-  let del_ptr = bytesToInt32Ptr(deletion_bytes)
+  let nSeq = int(num_sequences)
+  let nRes = int(num_res)
+  let oneHot = int(num_msa_one_hot)
+  let total = nSeq * nRes
 
-  var counts = newSeq[int64](num_res * num_msa_one_hot)
-  var deletion_counts = newSeq[int32](num_res)
+  let intView = borrowBuffer[int32](int_msa_bytes, PyBUF_SIMPLE, total)
+  let delView = borrowBuffer[int32](deletion_bytes, PyBUF_SIMPLE, total)
+  let intPtr = intView.data
+  let delPtr = delView.data
 
-  for s in 0 ..< num_sequences:
-    let row_offset = s * num_res
-    for r in 0 ..< num_res:
-      let value = int_ptr[row_offset + r]
-      if value < 0 or value >= num_msa_one_hot:
+  var counts = newSeq[int32](nRes * oneHot)
+  var delCounts = newSeq[int32](nRes)
+  let countsPtr = if counts.len > 0: cast[ptr UncheckedArray[int32]](addr counts[0]) else: nil
+  let delCountsPtr = if delCounts.len > 0: cast[ptr UncheckedArray[int32]](addr delCounts[0]) else: nil
+
+  {.push boundChecks: off, overflowChecks: off.}
+  for s in 0 ..< nSeq:
+    let rowOff = s * nRes
+    for r in 0 ..< nRes:
+      let v = int(intPtr[rowOff + r])
+      if unlikely(v < 0 or v >= oneHot):
         raise newException(
           ValueError,
-          "MSA residue type " & $value & " is out of range for " &
-          $num_msa_one_hot & " one-hot classes"
+          "MSA residue type " & $v & " is out of range for " & $oneHot & " one-hot classes"
         )
-      counts[r * num_msa_one_hot + value] += 1
-      if del_ptr[row_offset + r] > 0:
-        inc deletion_counts[r]
+      inc countsPtr[r * oneHot + v]
+      if delPtr[rowOff + r] > 0'i32:
+        inc delCountsPtr[r]
+  {.pop.}
 
-  var profile_obj, deletion_mean_obj: PPyObject
-  var profile_ptr: ptr UncheckedArray[float64]
-  var deletion_mean_ptr: ptr UncheckedArray[float32]
-  (profile_obj, profile_ptr) = newTypedByteArray[float64](counts.len * sizeof(float64))
-  (deletion_mean_obj, deletion_mean_ptr) = newTypedByteArray[float32](num_res * sizeof(float32))
+  var (profOwned, profPtr) = newPyBytes[float64](counts.len)
+  var (delMeanOwned, delMeanPtr) = newPyBytes[float32](nRes)
 
-  for i, count in counts:
-    profile_ptr[i] = float64(count) / float64(num_sequences)
-  for r in 0 ..< num_res:
-    deletion_mean_ptr[r] = float32(deletion_counts[r]) / float32(num_sequences)
+  let denom64 = float64(nSeq)
+  let denom32 = float32(nSeq)
+  {.push boundChecks: off, overflowChecks: off.}
+  for i in 0 ..< counts.len:
+    profPtr[i] = float64(countsPtr[i]) / denom64
+  for r in 0 ..< nRes:
+    delMeanPtr[r] = float32(delCountsPtr[r]) / denom32
+  {.pop.}
 
-  (profile_obj, deletion_mean_obj)
+  (profOwned.release(), delMeanOwned.release())

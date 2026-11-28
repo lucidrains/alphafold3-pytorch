@@ -1,142 +1,162 @@
-# Nim implementation of species id extraction from MSA descriptions, mirroring
-# `alphafold3_pytorch.data.msa_parsing.get_identifiers`:
+# Zero-copy species ID extraction mirroring
+# `alphafold3_pytorch.data.msa_parsing.get_identifiers`.
 #
-# * `tab_separated_alignment_headers = True`: species id is the last
-#   tab-separated token of the description (stripped), or `""` when the
-#   description contains no tab.
-# * `tab_separated_alignment_headers = False`: the first whitespace-delimited
-#   token (up to the first `/`) is matched against the UniProt identifier
-#   pattern, e.g. `tr|A0A146SKV9|A0A146SKV9_FUNHE` -> `FUNHE`. The Python path
-#   uses `re.search` with
-#   `^(?:tr|sp)\|[A-Za-z0-9]{6,10}(?:_\d)?\|(?:[A-Za-z0-9]+)_([A-Za-z0-9]){1,5}(?:_\d+)?$`
-#   (VERBOSE, anchored) on the whitespace-stripped identifier; the manual
-#   matcher below is equivalent, including greedy-quantifier backtracking
-#   cases such as 6-10 digit accession lengths.
+# Operates directly on borrowed CPython UTF-8 buffers with zero intermediate
+# Nim string allocations, sharing a single empty Python `str` for non-matches.
 
 import nimpy
+import nimpy/py_types
+import py_common
 
-proc isAlphaNum(c: char): bool =
-  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')
+proc stripSpan(p: ptr UncheckedArray[char]; a, b: int; asciiOnly: bool): (int, int) {.inline.} =
+  var s = a
+  var e = b
+  if asciiOnly:
+    while s < e and p[s] in AsciiSpace:
+      inc s
+    while e > s and p[e - 1] in AsciiSpace:
+      dec e
+  else:
+    while s < e:
+      let (code, width) = decodeUtf8(p, s)
+      if not isPySpace(code):
+        break
+      s += width
+    while e > s:
+      let rStart = runeStartBefore(p, e)
+      let (code, _) = decodeUtf8(p, rStart)
+      if not isPySpace(code):
+        break
+      e = rStart
+  (s, e)
 
-proc isDigit(c: char): bool =
-  c >= '0' and c <= '9'
-
-proc isAsciiSpace(c: char): bool =
-  c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\v' or c == '\f'
-
-proc parseSpeciesIdentifier(identifier: string): string =
-  ## Python `_parse_sequence_identifier`: regex on `identifier.strip()`; returns
-  ## `""` when there is no match.
-  var start = 0
-  var finish = identifier.len
-  while start < finish and isAsciiSpace(identifier[start]):
-    inc start
-  while finish > start and isAsciiSpace(identifier[finish - 1]):
-    dec finish
-
-  let n = finish
-  var i = start
+proc matchUniprotSpecies(p: ptr UncheckedArray[char]; a, b: int): (int, int) {.inline.} =
+  ## Match `^(?:tr|sp)\|[A-Za-z0-9]{6,10}(?:_\d)?\|(?:[A-Za-z0-9]+)_([A-Za-z0-9]){1,5}(?:_\d+)?$`
+  ## over `p[a ..< b]`; returns `(start, len)` with `len == 0` on mismatch.
+  var i = a
 
   # (?:tr|sp)\|
-  if n - i >= 3 and
-      (identifier[i] == 't' and identifier[i + 1] == 'r' or
-       identifier[i] == 's' and identifier[i + 1] == 'p') and
-      identifier[i + 2] == '|':
-    i += 3
-  else:
-    return ""
+  if b - i < 3 or p[i + 2] != '|' or not (
+      (p[i] == 't' and p[i + 1] == 'r') or
+      (p[i] == 's' and p[i + 1] == 'p')):
+    return (0, 0)
+  i += 3
 
   # [A-Za-z0-9]{6,10}
-  var acc = 0
-  while i < n and isAlphaNum(identifier[i]):
+  let accStart = i
+  while i < b and p[i] in AsciiAlphaNum:
     inc i
-    inc acc
-  if acc < 6 or acc > 10:
-    return ""
+  let accLen = i - accStart
+  if accLen < 6 or accLen > 10:
+    return (0, 0)
 
   # (?:_\d)?
-  if i + 1 < n and identifier[i] == '_' and isDigit(identifier[i + 1]):
+  if i + 1 < b and p[i] == '_' and p[i + 1] in AsciiDigits:
     i += 2
 
   # \|
-  if i >= n or identifier[i] != '|':
-    return ""
+  if i >= b or p[i] != '|':
+    return (0, 0)
   inc i
 
   # (?:[A-Za-z0-9]+)_
-  var entry = 0
-  while i < n and isAlphaNum(identifier[i]):
+  let entryStart = i
+  while i < b and p[i] in AsciiAlphaNum:
     inc i
-    inc entry
-  if entry == 0 or i >= n or identifier[i] != '_':
-    return ""
+  if i == entryStart or i >= b or p[i] != '_':
+    return (0, 0)
   inc i
 
   # ([A-Za-z0-9]){1,5}
-  var species = ""
-  var sp = 0
-  while i < n and isAlphaNum(identifier[i]) and sp < 5:
-    species.add(identifier[i])
+  let spStart = i
+  let spLimit = min(b, i + 5)
+  while i < spLimit and p[i] in AsciiAlphaNum:
     inc i
-    inc sp
-  if sp == 0:
-    return ""
+  let spLen = i - spStart
+  if spLen == 0:
+    return (0, 0)
 
   # (?:_\d+)?
-  if i < n and identifier[i] == '_' and i + 1 < n and isDigit(identifier[i + 1]):
-    i += 1
-    while i < n and isDigit(identifier[i]):
+  if i + 1 < b and p[i] == '_' and p[i + 1] in AsciiDigits:
+    i += 2
+    while i < b and p[i] in AsciiDigits:
       inc i
 
-  if i != n:
-    return ""
+  if i != b:
+    return (0, 0)
+  (spStart, spLen)
 
-  species
+proc extractSpeciesSpan(s: ByteSlice; tabSeparated: bool): (int, int) {.inline.} =
+  let p = s.data
+  let n = s.len
+  if n == 0:
+    return (0, 0)
 
-proc extractSequenceIdentifier(description: string): string =
-  ## Python `_extract_sequence_identifier`:
-  ## `description.split()[0].partition("/")[0]` (empty when none).
-  var start = 0
-  let n = description.len
-  while start < n and isAsciiSpace(description[start]):
-    inc start
-  var finish = start
-  while finish < n and not isAsciiSpace(description[finish]):
-    inc finish
+  let asciiOnly = isAllAscii(p, n)
 
-  let token = description[start ..< finish]
-  let slash = token.find('/')
-  if slash >= 0:
-    token[0 ..< slash]
+  if tabSeparated:
+    # Python: `description.split("\t")[-1].strip()` if "\t" in description else ""
+    var lastTab = -1
+    var i = n - 1
+    while i >= 0:
+      if p[i] == '\t':
+        lastTab = i
+        break
+      dec i
+    if lastTab < 0:
+      return (0, 0)
+    let (a, b) = stripSpan(p, lastTab + 1, n, asciiOnly)
+    return (a, b - a)
+
+  # Python: `description.split()[0].partition("/")[0]` then strip + uniprot regex
+  var tokStart = 0
+  var tokEnd = 0
+  if asciiOnly:
+    while tokStart < n and p[tokStart] in AsciiSpace:
+      inc tokStart
+    tokEnd = tokStart
+    while tokEnd < n and p[tokEnd] notin AsciiSpace:
+      inc tokEnd
   else:
-    token
+    while tokStart < n:
+      let (code, width) = decodeUtf8(p, tokStart)
+      if not isPySpace(code):
+        break
+      tokStart += width
+    tokEnd = tokStart
+    while tokEnd < n:
+      let (code, width) = decodeUtf8(p, tokEnd)
+      if isPySpace(code):
+        break
+      tokEnd += width
 
-proc lastTabToken(description: string): string =
-  ## Python `_parse_species_identifier` (tab-separated path):
-  ## `description.split("\t")[-1].strip()`, or `""` when there is no tab.
-  var last_start = -1
-  var i = 0
-  let n = description.len
-  while i < n:
-    if description[i] == '\t':
-      last_start = i + 1
-    inc i
-  if last_start < 0:
-    return ""
-  var finish = n
-  while finish > last_start and isAsciiSpace(description[finish - 1]):
-    dec finish
-  description[last_start ..< finish]
+  if tokStart >= tokEnd:
+    return (0, 0)
+
+  # Truncate at first '/'
+  var slashEnd = tokStart
+  while slashEnd < tokEnd and p[slashEnd] != '/':
+    inc slashEnd
+
+  matchUniprotSpecies(p, tokStart, slashEnd)
 
 proc species_ids*(
-    descriptions: seq[string],
-    tab_separated_alignment_headers: bool,
-): seq[string] {.exportpy.} =
-  ## Python `get_identifiers(description, ...).species_id` per description.
-  result = newSeq[string](descriptions.len)
-  for i, description in descriptions:
-    result[i] =
-      if tab_separated_alignment_headers:
-        lastTabToken(description)
-      else:
-        parseSpeciesIdentifier(extractSequenceIdentifier(description))
+    descriptions: PyObject;
+    tab_separated_alignment_headers: bool;
+): PPyObject {.exportpy.} =
+  let (descList, n) = requirePyList(descriptions)
+  var outSeq = OwnedPySeq(items: newSeq[PPyObject](n))
+  var emptyStr = OwnedPyObj(raw: newPyStrEmpty())
+
+  {.push boundChecks: off, overflowChecks: off.}
+  for i in 0 ..< n:
+    let s = borrowUtf8(pyListItem(descList, i))
+    let (spStart, spLen) = extractSpeciesSpan(s, tab_separated_alignment_headers)
+    if spLen == 0:
+      pyIncRef(emptyStr.raw)
+      outSeq.items[i] = emptyStr.raw
+    else:
+      outSeq.items[i] = newPyStr(addr s.data[spStart], spLen)
+  {.pop.}
+
+  outSeq.toPyList()

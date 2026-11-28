@@ -539,3 +539,13 @@ docker run -v .:/data --gpus all -it af3
     url     = {https://arxiv.org/abs/2607.27372},
 }
 ```
+
+```bibtex
+@inproceedings{jia2026antitheticnoise,
+    title   = {Antithetic Noise in Diffusion Models},
+    author  = {Jing Jia and Sifan Liu and Bowen Song and Wei Yuan and Liyue Shen and Guanyang Wang},
+    booktitle = {International Conference on Learning Representations},
+    year    = {2026},
+    url     = {https://arxiv.org/abs/2506.06185},
+}
+```

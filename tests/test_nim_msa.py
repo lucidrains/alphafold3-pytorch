@@ -409,6 +409,7 @@ def test_nim_species_ids_match_python(nim_modules):
         "sp|P0C2L1|A3X1_LOXLA\t1\t2.0",
         "QFQGGGLVQPGGS\t143\t0.692",
         "a\tb\tc\t", "\t", "a\t", "\tb", "a b\tc d",
+        "a\t  BAR  ", "a\t\u00a0BAR\u00a0", "  \u00a0tr|A0A146SKV9|A0A146SKV9_FUNHE",
     ]
 
     for tab_separated in (False, True):
@@ -420,3 +421,34 @@ def test_nim_species_ids_match_python(nim_modules):
         ]
         nim_species = nim_species_id.species_ids(descriptions, tab_separated)
         assert nim_species == py_species
+
+
+def test_nim_msa_lazy_deletion_slice_add_and_partial_modes(nim_modules):
+    """Lazy flat deletion buffers survive truncate/concat, and partial Nim modes match Python."""
+    nim_a3m, nim_msa_features, nim_msa_stats, nim_species_id = nim_modules
+    a3m = "\x1f>h1\x1f\naaACD\n>h2\nACdD\n>h3\nACD\n"
+    chain_id_to_residue = {"A": {"chemtype": [0, 0, 0], "residue_index": [1, 2, 3]}}
+
+    py_msa = msa_parsing.parse_a3m(a3m, msa_type = "protein")
+    with patch.object(msa_parsing, "import_nim_a3m_parse", return_value = nim_a3m):
+        nim_msa = msa_parsing.parse_a3m(a3m, msa_type = "protein")
+
+    # truncate & add without materializing deletion_matrix beforehand
+    py_combined = py_msa.truncate(2) + py_msa.truncate(1)
+    nim_combined = nim_msa.truncate(2) + nim_msa.truncate(1)
+    assert object.__getattribute__(nim_combined, "deletion_matrix") is None
+
+    with _nim_path_patches(None, None, None, None):
+        py_chains = data_pipeline.make_msa_features({"A": py_combined}, chain_id_to_residue, num_msa_one_hot = 32)
+    with _nim_path_patches(nim_a3m, nim_msa_features, None, nim_species_id):
+        nim_no_stats = data_pipeline.make_msa_features({"A": nim_combined}, chain_id_to_residue, num_msa_one_hot = 32)
+    with _nim_path_patches(*nim_modules):
+        nim_full = data_pipeline.make_msa_features({"A": nim_combined}, chain_id_to_residue, num_msa_one_hot = 32)
+
+    for chains in (nim_no_stats, nim_full):
+        for key, value in py_chains[0].items():
+            assert np.array_equal(chains[0][key], value), key
+
+    # lazy materialization matches python exactly
+    assert nim_combined.deletion_matrix == py_combined.deletion_matrix
+

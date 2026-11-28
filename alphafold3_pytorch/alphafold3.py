@@ -13,7 +13,7 @@ from torch import nn
 from torch import Tensor, tensor, is_tensor, cat
 from torch.amp import autocast
 import torch.nn.functional as F
-from torch.utils._pytree import tree_map, tree_flatten
+from torch.utils._pytree import tree_map
 
 from torch.nn import (
     Module,
@@ -233,6 +233,12 @@ def identity(x, *args, **kwargs):
 
 def log(t, eps = 1e-20):
     return torch.log(t.clamp(min = eps))
+
+def is_batch_tensor(t, batch):
+    return is_tensor(t) and t.ndim > 0 and t.shape[0] == batch
+
+def repeat_batch_tensors(tree, batch, k):
+    return tree_map(lambda t: repeat(t, 'b ... -> (b k) ...', k = k) if is_batch_tensor(t, batch) else t, tree)
 
 def divisible_by(num, den):
     return (num % den) == 0
@@ -2646,15 +2652,24 @@ class ElucidatedAtomDiffusionReturn(NamedTuple):
     loss_breakdown: DiffusionLossBreakdown
     noise_sigmas: Float[' ba']
 
-# explorative modeling (forward xm)
-# Alexi Gladstone et al. https://arxiv.org/abs/2607.27372
+# K-antithetic gaussian noise - Jia et al. https://arxiv.org/abs/2506.06185
+
+def create_antithetic_noise(shape, candidates, device = None, dtype = None):
+    assert candidates >= 2
+
+    noise = torch.randn((candidates, *shape), device = device, dtype = dtype)
+    noise = noise - noise.mean(dim = 0, keepdim = True)
+    return noise * sqrt(candidates / (candidates - 1))
+
+# explorative modeling (forward xm) - Alexi Gladstone et al. https://arxiv.org/abs/2607.27372
 
 class XMWrapper(Module):
     def __new__(
         cls,
         edm: ElucidatedAtomDiffusion,
         candidates = 1,
-        max_batch_size = None
+        max_batch_size = None,
+        antithetic = None
     ):
         if candidates == 1:
             return edm
@@ -2665,7 +2680,8 @@ class XMWrapper(Module):
         self,
         edm: ElucidatedAtomDiffusion,
         candidates = 1,
-        max_batch_size = None
+        max_batch_size = None,
+        antithetic = None
     ):
         super().__init__()
         self.edm = edm
@@ -2673,41 +2689,39 @@ class XMWrapper(Module):
         assert candidates >= 1, 'candidates must be at least 1'
         self.candidates = candidates
         self.max_batch_size = max_batch_size
+        self.antithetic = default(antithetic, edm.antithetic)
 
-    def sample(self, *args, **kwargs):
-        return self.edm.sample(*args, **kwargs)
+    def sample(self, *args, antithetic = None, **kwargs):
+        return self.edm.sample(*args, antithetic = default(antithetic, self.antithetic), **kwargs)
 
     def forward(
         self,
         *args,
         candidates = None,
         max_batch_size = None,
+        antithetic = None,
         **kwargs
     ):
         candidates = default(candidates, self.candidates)
         max_batch_size = default(max_batch_size, self.max_batch_size)
+        antithetic = default(antithetic, self.antithetic)
 
         if candidates == 1:
             return self.edm(*args, **kwargs)
 
-        def is_batch_tensor(t, b):
-            return is_tensor(t) and t.ndim > 0 and t.shape[0] == b
+        atom_pos = kwargs.get('atom_pos_ground_truth', args[0] if len(args) > 0 else None)
+        assert exists(atom_pos)
 
-        # find batch size from first tensor in inputs
+        batch, device, dtype = atom_pos.shape[0], atom_pos.device, atom_pos.dtype
 
-        leaves, _ = tree_flatten((args, kwargs))
-        first_tensor = next(t for t in leaves if is_tensor(t))
-        batch = first_tensor.shape[0]
+        if not exists(kwargs.get('sigmas')):
+            kwargs['sigmas'] = self.edm.noise_distribution(batch, device = device).type(dtype)
 
-        if 'sigmas' not in kwargs:
-            kwargs['sigmas'] = self.edm.noise_distribution(batch)
+        args_candidates, kwargs_candidates = repeat_batch_tensors((args, kwargs), batch, candidates)
 
-        # repeat inputs K candidates times
-
-        args_candidates, kwargs_candidates = tree_map(
-            lambda t: repeat(t, 'b ... -> (b k) ...', k = candidates) if is_batch_tensor(t, batch) else t,
-            (args, kwargs)
-        )
+        if antithetic and not exists(kwargs_candidates.get('noise')):
+            noise = create_antithetic_noise(atom_pos.shape, candidates, device = device, dtype = dtype)
+            kwargs_candidates['noise'] = rearrange(noise, 'k b ... -> (b k) ...')
 
         total = batch * candidates
         chunk_size = default(max_batch_size, total)
@@ -2788,6 +2802,7 @@ class ElucidatedAtomDiffusion(Module):
         S_noise = 1.003,
         step_scale = 1.5,
         augment_during_sampling = True,
+        antithetic = True,
         lddt_mask_kwargs: dict = dict(),
         smooth_lddt_loss_kwargs: dict = dict(),
         weighted_rigid_align_kwargs: dict = dict(),
@@ -2823,6 +2838,7 @@ class ElucidatedAtomDiffusion(Module):
         # centre random augmenter
 
         self.augment_during_sampling = augment_during_sampling
+        self.antithetic = antithetic
         self.centre_random_augmenter = CentreRandomAugmentation(**centre_random_augmentation_kwargs)
 
         # weighted rigid align
@@ -2931,17 +2947,33 @@ class ElucidatedAtomDiffusion(Module):
         use_tqdm_pbar = True,
         tqdm_pbar_title = 'sampling time step',
         return_all_timesteps = False,
+        candidates = 1,
+        antithetic = None,
         **network_condition_kwargs
-    ) -> Float['b m 3'] | Float['ts b m 3']:
+    ) -> Float['b m 3'] | Float['b k m 3'] | Float['ts b m 3'] | Float['ts b k m 3']:
 
-        dtype = self.dtype
-        device = atom_mask.device
+        assert exists(atom_mask) and candidates >= 1
 
+        antithetic = default(antithetic, self.antithetic)
+        use_antithetic = antithetic and candidates > 1
+
+        dtype, device = self.dtype, atom_mask.device
         step_scale, num_sample_steps = self.step_scale, default(num_sample_steps, self.num_sample_steps)
+        batch, shape = atom_mask.shape[0], (*atom_mask.shape, 3)
 
-        shape = (*atom_mask.shape, 3)
+        if candidates > 1:
+            atom_mask, network_condition_kwargs = repeat_batch_tensors((atom_mask, network_condition_kwargs), batch, candidates)
 
         network_condition_kwargs.update(atom_mask = atom_mask)
+
+        # K-antithetic noise - Jia et al. https://arxiv.org/abs/2506.06185
+
+        def sample_noise():
+            if not use_antithetic:
+                return torch.randn((*atom_mask.shape, 3), dtype = dtype, device = device)
+
+            noise = create_antithetic_noise(shape, candidates, device = device, dtype = dtype)
+            return rearrange(noise, 'k b ... -> (b k) ...')
 
         # get the schedule, which is returned as (sigma, gamma) tuple, and pair up with the next sigma and gamma
 
@@ -2959,7 +2991,7 @@ class ElucidatedAtomDiffusion(Module):
 
         init_sigma = sigmas[0]
 
-        atom_pos = init_sigma * torch.randn(shape, dtype = dtype, device = device)
+        atom_pos = init_sigma * sample_noise()
 
         # gradually denoise
 
@@ -2972,11 +3004,9 @@ class ElucidatedAtomDiffusion(Module):
         for sigma, sigma_next, gamma in maybe_tqdm_wrapper(sigmas_and_gammas, desc = tqdm_pbar_title):
             sigma, sigma_next, gamma = tuple(t.item() for t in (sigma, sigma_next, gamma))
 
-            atom_pos = maybe_augment_fn(atom_pos.float()).type(dtype)
+            atom_pos = maybe_augment_fn(atom_pos.float(), repeat_transform = candidates if use_antithetic else 1).type(dtype)
 
-            eps = self.S_noise * torch.randn(
-                shape, dtype = dtype, device = device
-            )  # stochastic sampling
+            eps = self.S_noise * sample_noise()  # stochastic sampling
 
             sigma_hat = sigma + gamma * sigma
             atom_pos_hat = atom_pos + sqrt(sigma_hat ** 2 - sigma ** 2) * eps
@@ -3005,6 +3035,12 @@ class ElucidatedAtomDiffusion(Module):
 
         if clamp:
             atom_pos = atom_pos.clamp(-1., 1.)
+
+        # split K candidates back out
+
+        if candidates > 1:
+            pattern = 'ts (b k) ... -> ts b k ...' if return_all_timesteps else '(b k) ... -> b k ...'
+            atom_pos = rearrange(atom_pos, pattern, b = batch, k = candidates)
 
         return atom_pos
 
@@ -3049,6 +3085,7 @@ class ElucidatedAtomDiffusion(Module):
         filepath: List[str] | Tuple[str] | None = None,
         loss_reduction: Literal['mean', 'none'] = 'mean',
         sigmas: Float['b'] | None = None,
+        noise: Float['b m 3'] | None = None,
     ) -> ElucidatedAtomDiffusionReturn:
         verbose = default(verbose, self.verbose)
 
@@ -3063,7 +3100,7 @@ class ElucidatedAtomDiffusion(Module):
         sigmas = self.noise_distribution(batch_size, device = device).type(dtype) if not exists(sigmas) else sigmas
         padded_sigmas = rearrange(sigmas, 'b -> b 1 1')
 
-        noise = torch.randn_like(atom_pos_ground_truth)
+        noise = torch.randn_like(atom_pos_ground_truth) if not exists(noise) else noise
 
         noised_atom_pos = atom_pos_ground_truth + padded_sigmas * noise  # alphas are 1. in the paper
 
@@ -4295,7 +4332,8 @@ class CentreRandomAugmentation(Module):
     def forward(
         self,
         coords: Float['b n 3'],
-        mask: Bool['b n'] | None = None
+        mask: Bool['b n'] | None = None,
+        repeat_transform: int = 1
     ) -> Float['b n 3']:
         """
         coords: coordinates to be augmented
@@ -4315,12 +4353,12 @@ class CentreRandomAugmentation(Module):
 
         centered_coords = coords - coords_mean
 
-        # Generate random rotation matrix
-        rotation_matrix = self._random_rotation_matrix(batch_size)
+        # Generate random rotation matrix and translation vector
+        assert divisible_by(batch_size, repeat_transform)
+        num_transforms = batch_size // repeat_transform
 
-        # Generate random translation vector
-        translation_vector = self._random_translation_vector(batch_size)
-        translation_vector = rearrange(translation_vector, 'b c -> b 1 c')
+        rotation_matrix = repeat(self._random_rotation_matrix(num_transforms), 'b i j -> (b k) i j', k = repeat_transform)
+        translation_vector = repeat(self._random_translation_vector(num_transforms), 'b c -> (b k) 1 c', k = repeat_transform)
 
         # Apply rotation and translation
         augmented_coords = einsum(centered_coords, rotation_matrix, 'b n i, b j i -> b n j') + translation_vector
@@ -6329,6 +6367,7 @@ class Alphafold3(Module):
         num_rollout_steps = 20,
         diffusion_num_augmentations = 48,
         diffusion_candidates = 1,
+        diffusion_antithetic = True,
         diffusion_max_batch_size = None,
         loss_confidence_weight = 1e-4,
         loss_distogram_weight = 1e-2,
@@ -6644,6 +6683,7 @@ class Alphafold3(Module):
         self.edm = ElucidatedAtomDiffusion(
             self.diffusion_module,
             sigma_data = sigma_data,
+            antithetic = diffusion_antithetic,
             smooth_lddt_loss_kwargs = dict(
                 nucleic_acid_cutoff = lddt_mask_nucleic_acid_cutoff,
                 other_cutoff = lddt_mask_other_cutoff,
@@ -6651,7 +6691,12 @@ class Alphafold3(Module):
             **edm_kwargs
         )
 
-        self.edm = XMWrapper(self.edm, candidates = diffusion_candidates, max_batch_size = diffusion_max_batch_size)
+        self.edm = XMWrapper(
+            self.edm,
+            candidates = diffusion_candidates,
+            max_batch_size = diffusion_max_batch_size,
+            antithetic = diffusion_antithetic
+        )
 
         self.num_rollout_steps = num_rollout_steps
 
@@ -6887,6 +6932,8 @@ class Alphafold3(Module):
         distogram_atom_indices: Int['b n'] | None = None,
         molecule_atom_indices: Int['b n'] | None = None, # the 'token centre atoms' mentioned in the paper, unsure where it is used in the architecture
         num_sample_steps: int | None = None,
+        num_diffusion_samples: int = 1,
+        diffusion_antithetic: bool | None = None,
         atom_pos: Float['b m 3'] | None = None,
         distance_labels: Int['b n n'] | Int['b m m'] | None = None,
         resolved_labels: Int['b m'] | None = None,
@@ -6909,8 +6956,10 @@ class Alphafold3(Module):
         filepath: List[str] | Tuple[str] | None = None,
     ) -> (
         Float['b m 3'] |
+        Float['b k m 3'] |
         List[Structure] |
         Float['ts b m 3'] |
+        Float['ts b k m 3'] |
         Tuple[Float['b m 3'] | List[Structure] | Float['ts b m 3'], ConfidenceHeadLogits | Alphafold3Logits] |
         Float[''] |
         Tuple[Float[''], LossBreakdown]
@@ -7289,8 +7338,12 @@ class Alphafold3(Module):
             logger.info("Sampling atomic coordinates...")
 
         if not return_loss:
+            assert not (num_diffusion_samples > 1 and (return_confidence_head_logits or return_bio_pdb_structures))
+
             sampled_atom_pos = self.edm.sample(
                 num_sample_steps = num_sample_steps,
+                candidates = num_diffusion_samples,
+                antithetic = diffusion_antithetic,
                 atom_feats = atom_feats,
                 atompair_feats = atompair_feats,
                 atom_parent_ids = atom_parent_ids,
@@ -7305,7 +7358,8 @@ class Alphafold3(Module):
             )
 
             if exists(atom_mask):
-                sampled_atom_pos = einx.where('b m, ... b m c, -> ... b m c', atom_mask, sampled_atom_pos, 0.)
+                mask_pattern = 'b m, ... b k m c, -> ... b k m c' if num_diffusion_samples > 1 else 'b m, ... b m c, -> ... b m c'
+                sampled_atom_pos = einx.where(mask_pattern, atom_mask, sampled_atom_pos, 0.)
 
             if return_confidence_head_logits:
                 confidence_head_atom_pos_input = sampled_atom_pos.clone()

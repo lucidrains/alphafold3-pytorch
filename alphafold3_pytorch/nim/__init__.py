@@ -67,10 +67,21 @@ def import_nim_msa_stats() -> Optional[Any]:
     return _load_nim_modules().get('msa_stats')
 
 
-def deletion_bytes_to_matrix(deletion_bytes: bytes, row_lengths: List[int]) -> List[List[int]]:
+def deletion_bytes_to_matrix(deletion_bytes, row_lengths) -> List[List[int]]:
     """Decode a flat int32 buffer and row lengths into a list of deletion rows."""
-    if not row_lengths:
+    lengths = (
+        row_lengths
+        if isinstance(row_lengths, np.ndarray)
+        else np.frombuffer(row_lengths, dtype = np.int32)
+        if isinstance(row_lengths, (bytes, bytearray, memoryview))
+        else np.asarray(row_lengths, dtype = np.int32)
+    )
+    if len(lengths) == 0:
         return []
 
-    deletions_flat = np.frombuffer(deletion_bytes, dtype = np.int32)
-    return [row.tolist() for row in np.split(deletions_flat, np.cumsum(row_lengths[:-1]))]
+    deletions_flat = (
+        deletion_bytes
+        if isinstance(deletion_bytes, np.ndarray)
+        else np.frombuffer(deletion_bytes, dtype = np.int32)
+    )
+    return [row.tolist() for row in np.split(deletions_flat, np.cumsum(lengths[:-1]))]

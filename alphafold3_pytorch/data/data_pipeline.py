@@ -23,7 +23,6 @@ from alphafold3_pytorch.data.template_parsing import (
     _extract_template_features,
 )
 from alphafold3_pytorch.nim import (
-    deletion_bytes_to_matrix,
     import_nim_msa_features,
     import_nim_msa_stats,
     import_nim_species_id,
@@ -114,64 +113,113 @@ def make_msa_mask(features: FeatureDict) -> FeatureDict:
     return features
 
 
-@typecheck
-def _nim_msa_chain_to_int_features(
+_DELETION_VALUE_LUT = (
+    np.arctan(np.arange(256, dtype=np.float32) / 3.0) * (2.0 / np.pi)
+).astype(np.float32)
+_CHEMTYPE_LUT_CACHE: Dict[int, Tuple[np.ndarray, int]] = {}
+
+
+def _get_chemtype_lut_tables(unique_chemtypes: Set[int]) -> Tuple[np.ndarray, np.ndarray]:
+    """Build contiguous `(num_chemtypes, 256)` lookup table pre-filled with `restype_num`."""
+    max_chemtype = max(unique_chemtypes) if unique_chemtypes else -1
+    lut = np.zeros((max_chemtype + 1, 256), dtype=np.int32)
+    restype_nums = np.zeros(max_chemtype + 1, dtype=np.int32)
+
+    for chemtype in unique_chemtypes:
+        cached = _CHEMTYPE_LUT_CACHE.get(chemtype)
+        if cached is None:
+            consts = get_residue_constants(res_chem_index=chemtype)
+            rt_num = int(consts.restype_num)
+            row = np.full(256, rt_num, dtype=np.int32)
+            for msa_char, msa_id in consts.MSA_CHAR_TO_ID.items():
+                row[ord(msa_char)] = int(msa_id)
+            cached = (row, rt_num)
+            _CHEMTYPE_LUT_CACHE[chemtype] = cached
+        lut[chemtype], restype_nums[chemtype] = cached
+
+    return lut, restype_nums
+
+
+def _nim_featurize_msa_chain(
     nim_msa_features,
-    sequences: List[str],
-    deletion_rows: List[List[int]],
+    msa: msa_parsing.Msa,
+    unique_indices: List[int],
     chain_chemtype,
     chain_residue_index,
     ligand_chemtype_index: int,
-) -> Tuple[List[List[int]], List[List[int]], bytes, bytes]:
-    """Convert unique MSA sequences to integer residue types and deletion values with Nim.
+    max_alignments: int,
+    num_msa_one_hot: int,
+    compute_stats: bool,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Single-pass zero-copy MSA featurization directly into writable NumPy buffers."""
+    chem_arr = np.ascontiguousarray(chain_chemtype, dtype=np.int32)
+    res_idx_arr = np.ascontiguousarray(chain_residue_index, dtype=np.int32)
+    num_res = len(chem_arr)
+    num_unique = len(unique_indices)
 
-    The raw int32 buffers are returned alongside the decoded lists so that
-    downstream Nim computations can consume them zero-copy.
-    """
-    chain_chemtype = np.asarray(chain_chemtype, dtype=np.int32)
-    chain_residue_index = np.asarray(chain_residue_index, dtype=np.int32)
+    lut, restype_nums = _get_chemtype_lut_tables(set(chem_arr.tolist()))
+    uniq_arr = np.asarray(unique_indices, dtype=np.int32)
 
-    # NOTE: build the per-chemtype lookup tables, mirroring the
-    # `chemtype_constants_cache` of the Python path.
-    unique_chemtypes = set(chain_chemtype.tolist())
-    max_chemtype = max(unique_chemtypes) if unique_chemtypes else -1
+    del_flat_pair = object.__getattribute__(msa, "_deletion_flat")
+    if del_flat_pair is not None:
+        del_flat, del_row_lens = del_flat_pair
+        sequences_arg = msa.sequences if isinstance(msa.sequences, list) else list(msa.sequences)
+    else:
+        sequences_arg = [msa.sequences[i] for i in unique_indices]
+        del_rows = [msa.deletion_matrix[i] for i in unique_indices]
+        del_flat = (
+            np.concatenate([np.asarray(row, dtype=np.int32) for row in del_rows])
+            if del_rows
+            else np.empty(0, dtype=np.int32)
+        )
+        del_row_lens = np.asarray([len(row) for row in del_rows], dtype=np.int32)
+        uniq_arr = np.arange(num_unique, dtype=np.int32)
 
-    msa_char_to_id_tables = [[-1] * 256 for _ in range(max_chemtype + 1)]
-    restype_nums = [0] * (max_chemtype + 1)
+    msa_all_seq = np.empty((max_alignments, num_res), dtype=np.int64)
+    has_deletion_all_seq = np.empty((max_alignments, num_res), dtype=np.float32)
+    deletion_value_all_seq = np.empty((max_alignments, num_res), dtype=np.float32)
 
-    for chemtype in unique_chemtypes:
-        chem_residue_constants = get_residue_constants(res_chem_index=chemtype)
-        table = msa_char_to_id_tables[chemtype]
-        for msa_char, msa_id in chem_residue_constants.MSA_CHAR_TO_ID.items():
-            table[ord(msa_char)] = int(msa_id)
-        restype_nums[chemtype] = int(chem_residue_constants.restype_num)
-
-    deletion_matrix_flat = (
-        np.concatenate([np.asarray(row, dtype=np.int32) for row in deletion_rows]).tobytes()
-        if deletion_rows
-        else np.zeros(0, dtype=np.int32).tobytes()
+    stats_active = compute_stats and num_unique > 0
+    profile_all_seq = (
+        np.empty((num_res, num_msa_one_hot), dtype=np.float64)
+        if stats_active
+        else np.empty(0, dtype=np.float64)
     )
-    deletion_row_lengths = [len(row) for row in deletion_rows]
+    deletion_mean_all_seq = (
+        np.empty(num_res, dtype=np.float32)
+        if stats_active
+        else np.empty(0, dtype=np.float32)
+    )
 
-    int_msa_bytes, deletions_bytes, _ = nim_msa_features.msa_chain_to_int_features(
-        sequences,
-        chain_chemtype.tolist(),
-        chain_residue_index.tolist(),
-        deletion_matrix_flat,
-        deletion_row_lengths,
-        msa_char_to_id_tables,
+    nim_msa_features.featurize_msa_chain(
+        sequences_arg,
+        uniq_arr,
+        del_flat,
+        del_row_lens,
+        chem_arr,
+        res_idx_arr,
+        lut,
         restype_nums,
+        _DELETION_VALUE_LUT,
         ligand_chemtype_index,
+        GAP_ID,
+        max_alignments,
+        num_msa_one_hot,
+        stats_active,
+        msa_all_seq,
+        has_deletion_all_seq,
+        deletion_value_all_seq,
+        profile_all_seq,
+        deletion_mean_all_seq,
     )
 
-    int_msa = np.frombuffer(
-        int_msa_bytes, dtype=np.int32
-    ).reshape(len(sequences), len(chain_chemtype)).tolist()
-    deletion_matrix = np.frombuffer(
-        deletions_bytes, dtype=np.int32
-    ).reshape(len(sequences), len(chain_chemtype)).tolist()
-
-    return int_msa, deletion_matrix, int_msa_bytes, deletions_bytes
+    return (
+        msa_all_seq,
+        has_deletion_all_seq,
+        deletion_value_all_seq,
+        profile_all_seq if stats_active else None,
+        deletion_mean_all_seq if stats_active else None,
+    )
 
 
 @typecheck
@@ -228,9 +276,7 @@ def make_msa_features(
         deletion_values = [[0] * num_res]
         species = [""]
 
-        nim_sequences = []
-        nim_deletion_rows = []
-        nim_descriptions = []
+        unique_indices = []
 
         for sequence_index, sequence in enumerate(msa.sequences):
             if sequence_index == 0:
@@ -241,11 +287,9 @@ def make_msa_features(
             if sequence in seen_sequences:
                 continue
             seen_sequences.add(sequence)
+            unique_indices.append(sequence_index)
 
-            if exists(nim_msa_features):
-                nim_sequences.append(sequence)
-                nim_deletion_rows.append(msa.deletion_matrix[sequence_index])
-            else:
+            if not exists(nim_msa_features):
                 # Convert the MSA to integers while handling
                 # ligands and modified polymer residues.
                 msa_res_types = []
@@ -299,9 +343,7 @@ def make_msa_features(
                 int_msa.append(msa_res_types)
                 deletion_matrix.append(msa_deletion_values)
 
-            if exists(nim_species_id):
-                nim_descriptions.append(msa.descriptions[sequence_index])
-            else:
+            if not exists(nim_species_id):
                 # Parse species ID for MSA pairing if possible.
                 species_id = msa_parsing.get_identifiers(
                     description=msa.descriptions[sequence_index],
@@ -312,59 +354,80 @@ def make_msa_features(
                     species_id = "-1"  # Tag target sequence for filtering.
                 species_ids.append(species_id)
 
-        if exists(nim_msa_features):
-            int_msa, deletion_matrix, int_msa_bytes, deletions_bytes = _nim_msa_chain_to_int_features(
-                nim_msa_features,
-                nim_sequences,
-                nim_deletion_rows,
-                chain_chemtype,
-                chain_residue_index,
-                ligand_chemtype_index,
-            )
+        num_unique = len(unique_indices)
+        num_padding_alignments = max_alignments - num_unique
+        padding_species_ids = species * num_padding_alignments
 
-        if exists(nim_species_id) and nim_descriptions:
+        if exists(nim_species_id) and unique_indices:
+            nim_descriptions = (
+                msa.descriptions
+                if num_unique == len(msa.descriptions) and isinstance(msa.descriptions, list)
+                else [msa.descriptions[i] for i in unique_indices]
+            )
             species_ids = nim_species_id.species_ids(
                 nim_descriptions, tab_separated_alignment_headers
             )
             species_ids[0] = "-1"  # Tag target sequence for filtering.
 
-        # Pad the MSA to the maximum number of alignments across all chains for dataloading.
-        num_padding_alignments = max_alignments - len(int_msa)
-
-        padding_msa = gap_ids * num_padding_alignments
-        padding_deletion_matrix = deletion_values * num_padding_alignments
-        padding_species_ids = species * num_padding_alignments
-
-        # Construct MSA features for the chain.
-        chain = {
-            "msa_all_seq": np.array(int_msa + padding_msa, dtype=np.int64),
-            "msa_species_identifiers_all_seq": np.array(
-                species_ids + padding_species_ids, dtype=object
-            ),
-        }
-        padded_deletion_matrix = np.array(
-            deletion_matrix + padding_deletion_matrix, dtype=np.float32
-        )
-
-        chain["has_deletion_all_seq"] = np.clip(padded_deletion_matrix, 0.0, 1.0)
-        chain["deletion_value_all_seq"] = np.arctan(padded_deletion_matrix / 3.0) * (2.0 / np.pi)
-
-        chain["entity_id"] = np.array([entity_ids[msa.sequences[0]]], dtype=np.int64)
-
-        # NOTE: Here, we compute the profile and deletion average features for the unpadded MSA.
-        if exists(nim_msa_features) and exists(nim_msa_stats) and nim_sequences:
-            profile_bytes, deletion_mean_bytes = nim_msa_stats.msa_profile(
-                int_msa_bytes,
-                deletions_bytes,
-                len(nim_sequences),
-                num_res,
+        if exists(nim_msa_features):
+            (
+                msa_all_seq,
+                has_deletion_all_seq,
+                deletion_value_all_seq,
+                profile_all_seq,
+                deletion_mean_all_seq,
+            ) = _nim_featurize_msa_chain(
+                nim_msa_features,
+                msa,
+                unique_indices,
+                chain_chemtype,
+                chain_residue_index,
+                ligand_chemtype_index,
+                max_alignments,
                 num_msa_one_hot,
+                compute_stats=exists(nim_msa_stats),
             )
-            chain["profile_all_seq"] = np.frombuffer(profile_bytes, dtype = np.float64).reshape(
-                num_res, num_msa_one_hot
-            ).copy()
-            chain["deletion_mean_all_seq"] = np.frombuffer(deletion_mean_bytes, dtype = np.float32).copy()
+
+            chain = {
+                "msa_all_seq": msa_all_seq,
+                "msa_species_identifiers_all_seq": np.array(
+                    species_ids + padding_species_ids, dtype=object
+                ),
+                "has_deletion_all_seq": has_deletion_all_seq,
+                "deletion_value_all_seq": deletion_value_all_seq,
+                "entity_id": np.array([entity_ids[msa.sequences[0]]], dtype=np.int64),
+            }
+
+            if exists(profile_all_seq):
+                chain["profile_all_seq"] = profile_all_seq
+                chain["deletion_mean_all_seq"] = deletion_mean_all_seq
+            else:
+                chain["profile_all_seq"] = make_one_hot_np(
+                    msa_all_seq[:num_unique], num_msa_one_hot
+                ).mean(0)
+                chain["deletion_mean_all_seq"] = has_deletion_all_seq[:num_unique].mean(0)
         else:
+            # Pad the MSA to the maximum number of alignments across all chains for dataloading.
+            padding_msa = gap_ids * num_padding_alignments
+            padding_deletion_matrix = deletion_values * num_padding_alignments
+
+            # Construct MSA features for the chain.
+            chain = {
+                "msa_all_seq": np.array(int_msa + padding_msa, dtype=np.int64),
+                "msa_species_identifiers_all_seq": np.array(
+                    species_ids + padding_species_ids, dtype=object
+                ),
+            }
+            padded_deletion_matrix = np.array(
+                deletion_matrix + padding_deletion_matrix, dtype=np.float32
+            )
+
+            chain["has_deletion_all_seq"] = np.clip(padded_deletion_matrix, 0.0, 1.0)
+            chain["deletion_value_all_seq"] = np.arctan(padded_deletion_matrix / 3.0) * (2.0 / np.pi)
+
+            chain["entity_id"] = np.array([entity_ids[msa.sequences[0]]], dtype=np.int64)
+
+            # NOTE: Here, we compute the profile and deletion average features for the unpadded MSA.
             chain["profile_all_seq"] = make_one_hot_np(
                 np.array(int_msa, dtype=np.int64), num_msa_one_hot
             ).mean(0)
