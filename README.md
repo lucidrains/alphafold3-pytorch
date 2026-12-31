@@ -62,6 +62,8 @@ An optimized version leveraging Triton kernels is available in [MegaFold](https:
 
 - <a href="https://github.com/vandrw">Andrei</a> for taking on the gradio frontend interface!
 
+- <a href="https://github.com/sakshamzip2-sys">Saksham</a> for fixing a bug with atoms located at the origin!
+
 - <a href="https://github.com/patrick-kidger">Patrick</a> for <a href="https://docs.kidger.site/jaxtyping/">jaxtyping</a>, <a href="https://github.com/fferflo">Florian</a> for <a href="https://github.com/fferflo/einx">einx</a>, and of course, <a href="https://github.com/arogozhnikov">Alex</a> for <a href="https://einops.rocks/">einops</a>
 
 - Soumith and the Pytorch organization for giving me the opportunity to open source this work
